@@ -95,6 +95,14 @@ public final class TextViewUIStore {
     }
 }
 
+/// Hardware keyboard navigation actions targeting an active code completion popup.
+public enum TextViewCompletionKeyAction: Equatable, Sendable {
+    case selectPrevious
+    case selectNext
+    case accept
+    case dismiss
+}
+
 /// Messages that are posted by the TextViewUI
 public protocol TextViewUIDelegate {
     /// Callback that is invoked when the text changes and includes a handle to the TextView, so you can extract data as needed
@@ -118,6 +126,12 @@ public protocol TextViewUIDelegate {
     /// space (already adjusted for the scroll position), keyed by line number, and can be used to
     /// align external UI with the lines they reference.
     func uitextViewLineAnchorsChanged(_ textView: TextView, anchors: [Int: CGRect])
+    /// Returns whether a code completion popup is currently active and should capture
+    /// hardware keyboard navigation keys.
+    func uitextViewIsCompletionActive(_ textView: TextView) -> Bool
+    /// Invoked when a hardware keyboard command targets the active code completion popup.
+    /// Return `true` when the action was handled.
+    func uitextViewHandleCompletionKeyAction(_ textView: TextView, action: TextViewCompletionKeyAction) -> Bool
 }
 
 /// Default protocol implementaiton, does nothing
@@ -131,6 +145,12 @@ public extension TextViewUIDelegate{
     func uitextViewTryCompletion() -> Bool { return false }
     func textViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int) {}
     func uitextViewLineAnchorsChanged(_ textView: TextView, anchors: [Int: CGRect]) {}
+    func uitextViewIsCompletionActive(_ textView: TextView) -> Bool {
+        false
+    }
+    func uitextViewHandleCompletionKeyAction(_ textView: TextView, action: TextViewCompletionKeyAction) -> Bool {
+        false
+    }
 }
 /// SwiftUI wrapper for RuneStone's TextView
 ///
@@ -327,6 +347,7 @@ public struct TextViewUI: UIViewRepresentable {
 
     public func updateUIView(_ tv: TextView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.delegate = delegate
         if let language {
             if language !== coordinator.language {
                 tv.setLanguageMode(TreeSitterLanguageMode (language: language))
@@ -425,7 +446,7 @@ public struct TextViewUI: UIViewRepresentable {
         var text: Binding<String>
         var keyboardOffset: Binding<CGFloat>
         var includeLookupSymbol: Bool
-        let delegate: TextViewUIDelegate
+        var delegate: TextViewUIDelegate
         let commands: TextViewCommands
         var lastEnd: UITextPosition?
         var indentStrategy: IndentStrategy = .tab(length: 4)
@@ -530,6 +551,14 @@ public struct TextViewUI: UIViewRepresentable {
 
         func lineAnchorsChanged(_ textView: PTextView, anchors: [Int: CGRect]) {
             delegate.uitextViewLineAnchorsChanged(textView, anchors: anchors)
+        }
+
+        func isCompletionActive(_ textView: PTextView) -> Bool {
+            delegate.uitextViewIsCompletionActive(textView)
+        }
+
+        func handleCompletionKeyAction(_ textView: PTextView, action: TextViewCompletionKeyAction) -> Bool {
+            delegate.uitextViewHandleCompletionKeyAction(textView, action: action)
         }
 
         public func textView(_ textView: TextView, canReplaceTextIn highlightedRange: HighlightedRange) -> Bool {
@@ -814,6 +843,8 @@ protocol PTextViewDelegate: AnyObject {
     func updateKeyboardLocation(_ textView: PTextView, _ location: CGFloat)
     func lookup(_ textView: PTextView, at: UITextPosition, word: String)
     func lineAnchorsChanged(_ textView: PTextView, anchors: [Int: CGRect])
+    func isCompletionActive(_ textView: PTextView) -> Bool
+    func handleCompletionKeyAction(_ textView: PTextView, action: TextViewCompletionKeyAction) -> Bool
 }
 
 /// This is a subclass of TextView, which I use to implement the breakpoint features
@@ -828,15 +859,112 @@ class PTextView: TextView {
     var overlayView: OverlayView
     weak var ptDelegate: PTextViewDelegate?
 
+    /// Test seam used by RunestoneUITests when no host window is present.
+    /// Nil in production, where live `isFirstResponder` and `markedTextRange` are read.
+    var completionKeyResponderStateProvider: (() -> (isFirstResponder: Bool, hasMarkedText: Bool))?
+
+    private lazy var completionKeyCommands: [UIKeyCommand] = {
+        let specs: [(input: String, action: Selector, repeatable: Bool)] = [
+            (UIKeyCommand.inputDownArrow, #selector(completionSelectNext(_:)), true),
+            (UIKeyCommand.inputUpArrow, #selector(completionSelectPrevious(_:)), true),
+            ("\r", #selector(completionAccept(_:)), false),
+            ("\t", #selector(completionAccept(_:)), false),
+            (UIKeyCommand.inputEscape, #selector(completionDismiss(_:)), false),
+        ]
+        return specs.map { spec in
+            let command = UIKeyCommand(input: spec.input, modifierFlags: [], action: spec.action)
+            command.wantsPriorityOverSystemBehavior = true
+            command.allowsAutomaticLocalization = false
+            command.allowsAutomaticMirroring = false
+            if #available(iOS 26.0, visionOS 26.0, *) {
+                command.repeatBehavior = spec.repeatable ? .repeatable : .nonRepeatable
+            }
+            return command
+        }
+    }()
+
+    private static let completionKeySelectors: Set<Selector> = [
+        #selector(completionSelectNext(_:)),
+        #selector(completionSelectPrevious(_:)),
+        #selector(completionAccept(_:)),
+        #selector(completionDismiss(_:)),
+    ]
+
+    static func shouldInterceptCompletionKeys(
+        isFirstResponder: Bool,
+        hasMarkedText: Bool,
+        isCompletionActive: Bool
+    ) -> Bool {
+        guard isFirstResponder, !hasMarkedText else {
+            return false
+        }
+        return isCompletionActive
+    }
+
+    private var shouldInterceptCompletionKeys: Bool {
+        let state = completionKeyResponderStateProvider?() ?? (
+            isFirstResponder: isFirstResponder,
+            hasMarkedText: markedTextRange != nil
+        )
+        let isActive = ptDelegate?.isCompletionActive(self) ?? false
+        return Self.shouldInterceptCompletionKeys(
+            isFirstResponder: state.isFirstResponder,
+            hasMarkedText: state.hasMarkedText,
+            isCompletionActive: isActive
+        )
+    }
+
     var lineMarkerSpace: CGFloat {
         let f = theme.font
         return f.ascender + abs(f.descender) + f.leading
     }
 
+    override var keyCommands: [UIKeyCommand]? {
+        let base = super.keyCommands ?? []
+        guard shouldInterceptCompletionKeys else {
+            return base.isEmpty ? nil : base
+        }
+        return completionKeyCommands + base
+    }
+
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if Self.completionKeySelectors.contains(action) {
+            return shouldInterceptCompletionKeys
+        }
         let v = super.canPerformAction(action, withSender: sender)
         //print ("Can perform \(action) -> \(v)")
         return v
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if shouldInterceptCompletionKeys {
+            let hasHorizontalArrow = presses.contains { press in
+                guard let key = press.key else {
+                    return false
+                }
+                return key.keyCode == .keyboardLeftArrow || key.keyCode == .keyboardRightArrow
+            }
+            if hasHorizontalArrow {
+                _ = ptDelegate?.handleCompletionKeyAction(self, action: .dismiss)
+            }
+        }
+        super.pressesBegan(presses, with: event)
+    }
+
+    @objc private func completionSelectNext(_ sender: UIKeyCommand) {
+        _ = ptDelegate?.handleCompletionKeyAction(self, action: .selectNext)
+    }
+
+    @objc private func completionSelectPrevious(_ sender: UIKeyCommand) {
+        _ = ptDelegate?.handleCompletionKeyAction(self, action: .selectPrevious)
+    }
+
+    @objc private func completionAccept(_ sender: UIKeyCommand) {
+        _ = ptDelegate?.handleCompletionKeyAction(self, action: .accept)
+    }
+
+    @objc private func completionDismiss(_ sender: UIKeyCommand) {
+        _ = ptDelegate?.handleCompletionKeyAction(self, action: .dismiss)
     }
 
     func getWordUnderSelection(pos: UITextRange) -> String? {
