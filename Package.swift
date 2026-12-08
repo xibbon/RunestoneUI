@@ -5,6 +5,7 @@ import PackageDescription
 
 let package = Package(
     name: "RunestoneUI",
+    defaultLocalization: "en",
     platforms: [.iOS(.v17)],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
@@ -22,7 +23,8 @@ let package = Package(
             name: "RunestoneUI",
             dependencies: [
                 .product (name: "Runestone", package: "Runestone")
-            ]),
+            ],
+            resources: [.process("Resources")]),
         .testTarget(
             name: "RunestoneUITests",
             dependencies: ["RunestoneUI"]),
