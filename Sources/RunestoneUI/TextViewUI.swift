@@ -111,6 +111,8 @@ public protocol TextViewUIDelegate {
     func uitextViewLoaded (_ textView: TextView)
     /// Method invoked when the user tapped on the specified line in the gutter portion of the UI, usually used to toggle breakpoints on/off
     func uitextViewGutterTapped (_ textView: TextView, line: Int)
+    /// Optional context menu for a secondary-click or long-press on a line in the gutter.
+    func uitextViewGutterContextMenu(_ textView: TextView, line: Int, sourceView: UIView, sourceRect: CGRect) -> UIMenu?
     /// Method invoked when the user tapped a signal-connection marker in the gutter.
     func uitextViewSignalConnectionMarkerTapped (_ textView: TextView, line: Int)
     /// The user tapped on "Lookup Symbol", so perform something with the symbol that was extracted (provided in `word`)
@@ -121,6 +123,8 @@ public protocol TextViewUIDelegate {
     func uitextViewTryCompletion() -> Bool
     /// Invoked when there is reason to recalculate breakpoints when lines are added or removed
     func uitextViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int)
+    /// Invoked when lines are added or removed, including whether the edit started at column 0 of `changeLineIndex`.
+    func uitextViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int, startsAtColumnZero: Bool)
     /// Invoked when the on-screen location of the lines flagged in `breakpoints` changes, due to
     /// scrolling, layout or text edits.  The rectangles are in the text view's viewport coordinate
     /// space (already adjusted for the scroll position), keyed by line number, and can be used to
@@ -139,11 +143,17 @@ public extension TextViewUIDelegate{
     func uitextViewChanged (_ textView: TextView) {}
     func uitextViewLoaded (_ textView: TextView) {}
     func uitextViewGutterTapped (_ textView: TextView, line: Int) {}
+    func uitextViewGutterContextMenu(_ textView: TextView, line: Int, sourceView: UIView, sourceRect: CGRect) -> UIMenu? {
+        nil
+    }
     func uitextViewSignalConnectionMarkerTapped (_ textView: TextView, line: Int) {}
     func uitextViewRequestWordLookup (_ textView: TextView, at: UITextPosition, word: String) {}
     func uitextViewDidChangeSelection (_ textView: TextView) {}
     func uitextViewTryCompletion() -> Bool { return false }
     func textViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int) {}
+    func uitextViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int, startsAtColumnZero: Bool) {
+        uitextViewDidInvalidateBreakpoints(textView, changeLineIndex: changeLineIndex, diff: diff)
+    }
     func uitextViewLineAnchorsChanged(_ textView: TextView, anchors: [Int: CGRect]) {}
     func uitextViewIsCompletionActive(_ textView: TextView) -> Bool {
         false
@@ -190,6 +200,8 @@ public struct TextViewUI: UIViewRepresentable {
     @Environment(\.textViewStore) var store: TextViewUIStore?
     @Binding var text: String
     @Binding var breakpoints: Set<Int>
+    let disabledBreakpoints: Set<Int>
+    let conditionalBreakpoints: Set<Int>
     @Binding var keyboardOffset: CGFloat
     @State var showInputAccessoryView: Bool?
     let signalConnectionMarkers: [TextViewSignalConnectionMarker]
@@ -202,6 +214,8 @@ public struct TextViewUI: UIViewRepresentable {
     ///  - commands: you create an instance of this class and pass it here, and you can then control the TextViewUI by issuing commands there
     ///  - keyboardOffset: if this is provided, the location of the keyboard offset is
     ///  - breakpoints: Optional, if set is a set of line numbers that should be flagged with a breakpoint indicator in the gutter portion of the text view
+    ///  - disabledBreakpoints: Optional set of line numbers whose breakpoint marker should render in disabled style
+    ///  - conditionalBreakpoints: Optional set of line numbers whose breakpoint marker should show the inner pointer indicator
     ///  - signalConnectionMarkers: Optional, if set these line numbers are shown with a signal-connection indicator in the gutter
     ///  - delegate: instance that implements the various methods required to support the TextView
     public init (
@@ -209,6 +223,8 @@ public struct TextViewUI: UIViewRepresentable {
         commands: TextViewCommands,
         keyboardOffset: Binding<CGFloat> = .constant(0),
         breakpoints: Binding<Set<Int>> = .constant([]),
+        disabledBreakpoints: Set<Int> = [],
+        conditionalBreakpoints: Set<Int> = [],
         signalConnectionMarkers: [TextViewSignalConnectionMarker] = [],
         delegate: TextViewUIDelegate
     ) {
@@ -217,6 +233,8 @@ public struct TextViewUI: UIViewRepresentable {
         self.delegate = delegate
         self.commands = commands
         self._breakpoints = breakpoints
+        self.disabledBreakpoints = disabledBreakpoints
+        self.conditionalBreakpoints = conditionalBreakpoints
         self.signalConnectionMarkers = signalConnectionMarkers
     }
 
@@ -359,7 +377,11 @@ public struct TextViewUI: UIViewRepresentable {
         tv.lineHeightMultiplier = lineHeightMultiplier
         tv.text = text
         if let ptv = tv as? PTextView {
-            ptv.setBreakpoints(new: breakpoints)
+            ptv.setBreakpoints(
+                new: breakpoints,
+                disabled: disabledBreakpoints,
+                conditional: conditionalBreakpoints
+            )
             ptv.setSignalConnectionMarkers(new: signalConnectionMarkers)
             tv.gutterTrailingPadding = ptv.lineMarkerSpace
             signalMarkerDebugLog("Runestone updateUIView markerCount=\(signalConnectionMarkers.count) lines=\(signalConnectionMarkers.map(\.line))")
@@ -579,6 +601,20 @@ public struct TextViewUI: UIViewRepresentable {
 
         public func textViewDidInvalidateBreakpoints(_ textView: TextView, changeLineIndex: Int, diff: Int) {
             delegate.uitextViewDidInvalidateBreakpoints(textView, changeLineIndex: changeLineIndex, diff: diff)
+        }
+
+        public func textViewDidInvalidateBreakpoints(
+            _ textView: TextView,
+            changeLineIndex: Int,
+            diff: Int,
+            startsAtColumnZero: Bool
+        ) {
+            delegate.uitextViewDidInvalidateBreakpoints(
+                textView,
+                changeLineIndex: changeLineIndex,
+                diff: diff,
+                startsAtColumnZero: startsAtColumnZero
+            )
         }
     }
 }
@@ -1001,10 +1037,11 @@ class PTextView: TextView {
     class BreakpointView: UIView {
     }
 
-    // We put this window on top of the textview, so we can capture taps on the gutter, which
-    // we translate into enabling/disabling a breakpoint.
-    class OverlayView: UIView {
+    // We put this window on top of the textview, so we can capture taps and context menus
+    // on the gutter without interfering with Runestone's text-selection gestures.
+    class OverlayView: UIView, UIContextMenuInteractionDelegate {
         weak var container: PTextView?
+        private var tapRecognizer: UITapGestureRecognizer?
 
         override init (frame: CGRect) {
             self.container = nil
@@ -1015,30 +1052,88 @@ class PTextView: TextView {
             backgroundColor = UIColor.clear
             isUserInteractionEnabled = true
 
-            addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(gutterTapped)))
+            let tap = UITapGestureRecognizer(target: self, action: #selector(gutterTapped))
+            tapRecognizer = tap
+            addGestureRecognizer(tap)
+            addInteraction(UIContextMenuInteraction(delegate: self))
         }
 
         required init?(coder: NSCoder) {
             fatalError()
         }
 
+        private func lineNumber(at location: CGPoint) -> Int? {
+            guard let container else {
+                return nil
+            }
+            guard let tapLocation = container.closestPosition(
+                to: CGPoint(x: location.x, y: location.y + container.contentOffset.y)
+            ) else {
+                return nil
+            }
+            let tapOffset = container.offset(from: container.beginningOfDocument, to: tapLocation)
+            return container.textLocation(at: tapOffset)?.lineNumber
+        }
+
         @objc
         func gutterTapped (sender: UITapGestureRecognizer) {
-            guard let container else { return }
+            guard let container else {
+                return
+            }
             guard let coordinator = container.editorDelegate as? TextViewUI.TextViewCoordinator else {
                 return
             }
-            guard sender.state == .ended else { return }
+            guard sender.state == .ended else {
+                return
+            }
             let location = sender.location (in: self)
             if let line = container.signalConnectionMarkerLine(at: location) {
                 coordinator.delegate.uitextViewSignalConnectionMarkerTapped(container, line: line)
                 return
             }
-            if let tapLocation = container.closestPosition(to: CGPoint(x: location.x, y: location.y+container.contentOffset.y)) {
-                let tapOffset = container.offset(from: container.beginningOfDocument, to: tapLocation)
-                if let line = container.textLocation(at: tapOffset) {
-                    coordinator.delegate.uitextViewGutterTapped(container, line: line.lineNumber)
-                }
+            if let line = lineNumber(at: location) {
+                coordinator.delegate.uitextViewGutterTapped(container, line: line)
+            }
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            guard let container,
+                  let coordinator = container.editorDelegate as? TextViewUI.TextViewCoordinator else {
+                return nil
+            }
+            if container.signalConnectionMarkerLine(at: location) != nil {
+                return nil
+            }
+            guard let line = lineNumber(at: location) else {
+                return nil
+            }
+            let sourceRect = CGRect(x: 0, y: max(0, location.y - 10), width: bounds.width, height: 20)
+            guard let menu = coordinator.delegate.uitextViewGutterContextMenu(
+                container,
+                line: line,
+                sourceView: self,
+                sourceRect: sourceRect
+            ) else {
+                return nil
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                menu
+            }
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            // Only cancel an in-flight tap once the context menu actually commits to displaying,
+            // so slow taps that release before menu presentation are never swallowed.
+            if let tapRecognizer, tapRecognizer.isEnabled {
+                tapRecognizer.isEnabled = false
+                tapRecognizer.isEnabled = true
             }
         }
     }
@@ -1134,12 +1229,18 @@ class PTextView: TextView {
         keyboardAnchorBottomConstraint = constraint
     }
 
-    var breakpointViews: [Int:UIView] = [:]
+    var breakpointViews: [Int: PointedRectangleView] = [:]
+    var disabledBreakpoints: Set<Int> = []
+    var conditionalBreakpoints: Set<Int> = []
     var signalConnectionMarkers: [Int: TextViewSignalConnectionMarker] = [:]
     var signalConnectionViews: [Int: UIView] = [:]
 
 
-    func setBreakpoints (new: Set<Int>) {
+    func setBreakpoints (
+        new: Set<Int>,
+        disabled: Set<Int> = [],
+        conditional: Set<Int> = []
+    ) {
         let removed = breakpoints.subtracting(new)
         for line in removed {
             if let view = breakpointViews [line] {
@@ -1148,8 +1249,11 @@ class PTextView: TextView {
             }
         }
         let added = new.subtracting(breakpoints)
+        let styleChanged = disabled != disabledBreakpoints || conditional != conditionalBreakpoints
         self.breakpoints = new
-        updateBreakpointView(for: added)
+        self.disabledBreakpoints = disabled
+        self.conditionalBreakpoints = conditional
+        updateBreakpointView(for: styleChanged ? new : added)
         publishLineAnchors()
     }
 
@@ -1225,11 +1329,15 @@ class PTextView: TextView {
                 width: max(0, gutterWidth - gutterLeadingPadding - 5 - reservedWidthForSignalMarker(on: bpLine, lineHeight: rect.height)),
                 height: rect.height
             )
+            let isDisabled = disabledBreakpoints.contains(bpLine)
+            let isConditional = conditionalBreakpoints.contains(bpLine)
             if let bpView = breakpointViews [bpLine] {
                 bpView.frame = bpFrame
+                bpView.updateAppearance(isDisabled: isDisabled, isConditional: isConditional)
             } else {
                 let prv = PointedRectangleView(frame: bpFrame)
                 prv.backgroundColor = UIColor.clear
+                prv.updateAppearance(isDisabled: isDisabled, isConditional: isConditional)
                 underlayView.addSubview(prv)
                 breakpointViews [bpLine] = prv
             }
@@ -1304,6 +1412,16 @@ class PTextView: TextView {
 
     class PointedRectangleView: UIView {
         let arrowSize: CGFloat = 5
+        private(set) var isDisabled: Bool = false
+        private(set) var isConditional: Bool = false
+
+        func updateAppearance(isDisabled: Bool, isConditional: Bool) {
+            if self.isDisabled != isDisabled || self.isConditional != isConditional {
+                self.isDisabled = isDisabled
+                self.isConditional = isConditional
+                setNeedsDisplay()
+            }
+        }
 
         override func draw(_ rect: CGRect) {
             // Define the start point of the path
@@ -1326,14 +1444,27 @@ class PTextView: TextView {
             path.addLine(to: bottomLeft)
             path.close()
 
-            UIColor.systemBlue.setFill()
-            //Color.accentColor.opacity(0.3)
+            let fillColor = isDisabled ? UIColor.systemGray : UIColor.systemBlue
+            fillColor.setFill()
             path.fill()
 
-            // Set the stroke color and stroke the path
-            UIColor.tintColor.setStroke()
+            let strokeColor = isDisabled ? UIColor.systemGray : UIColor.tintColor
+            strokeColor.setStroke()
             path.lineWidth = 1
             path.stroke()
+
+            if isConditional {
+                let insetY = rect.height * 0.24
+                let tipX = rect.maxX - 1.5
+                let baseX = max(rect.minX + 2, tipX - max(3.5, arrowSize * 0.85))
+                let innerArrow = UIBezierPath()
+                innerArrow.move(to: CGPoint(x: baseX, y: rect.minY + insetY))
+                innerArrow.addLine(to: CGPoint(x: tipX, y: rect.midY))
+                innerArrow.addLine(to: CGPoint(x: baseX, y: rect.maxY - insetY))
+                innerArrow.close()
+                UIColor.white.setFill()
+                innerArrow.fill()
+            }
         }
     }
 
