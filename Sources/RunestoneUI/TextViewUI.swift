@@ -1494,13 +1494,19 @@ class PTextView: TextView {
             path.stroke()
 
             if isConditional {
-                let insetY = rect.height * 0.24
-                let tipX = rect.maxX - 1.5
-                let baseX = max(rect.minX + 2, tipX - max(3.5, arrowSize * 0.85))
+                // Keep the inner pointer's slanted edges strictly parallel to the outer ribbon tip
+                // (outer slope dx/dy = arrowSize / halfOuterHeight).
+                let halfOuterHeight = max(rect.height / 2, 1)
+                let outerSlope = arrowSize / halfOuterHeight
+                let innerHalfHeight = halfOuterHeight * 0.56
+                let tipInset = max(1.6, arrowSize * 0.34)
+                let tipX = rect.maxX - tipInset
+                let innerRun = innerHalfHeight * outerSlope
+                let baseX = max(rect.minX + 1, tipX - innerRun)
                 let innerArrow = UIBezierPath()
-                innerArrow.move(to: CGPoint(x: baseX, y: rect.minY + insetY))
+                innerArrow.move(to: CGPoint(x: baseX, y: rect.midY - innerHalfHeight))
                 innerArrow.addLine(to: CGPoint(x: tipX, y: rect.midY))
-                innerArrow.addLine(to: CGPoint(x: baseX, y: rect.maxY - insetY))
+                innerArrow.addLine(to: CGPoint(x: baseX, y: rect.midY + innerHalfHeight))
                 innerArrow.close()
                 UIColor.white.setFill()
                 innerArrow.fill()
