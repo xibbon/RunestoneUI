@@ -1042,6 +1042,12 @@ class PTextView: TextView {
     class OverlayView: UIView, UIContextMenuInteractionDelegate {
         weak var container: PTextView?
         private var tapRecognizer: UITapGestureRecognizer?
+        private let menuAnchorView: UIView = {
+            let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 20))
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+            return view
+        }()
 
         override init (frame: CGRect) {
             self.container = nil
@@ -1051,6 +1057,7 @@ class PTextView: TextView {
             // backgroundColor = UIColor (red: 0.5, green: 0.0, blue: 0.0, alpha: 0.5)
             backgroundColor = UIColor.clear
             isUserInteractionEnabled = true
+            addSubview(menuAnchorView)
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(gutterTapped))
             tapRecognizer = tap
@@ -1110,7 +1117,13 @@ class PTextView: TextView {
             guard let line = lineNumber(at: location) else {
                 return nil
             }
-            let sourceRect = CGRect(x: 0, y: max(0, location.y - 10), width: bounds.width, height: 20)
+            let sourceRect = CGRect(
+                x: 0,
+                y: max(0, location.y - 10),
+                width: max(bounds.width, 1),
+                height: 20
+            )
+            menuAnchorView.frame = sourceRect
             guard let menu = coordinator.delegate.uitextViewGutterContextMenu(
                 container,
                 line: line,
@@ -1122,6 +1135,33 @@ class PTextView: TextView {
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
                 menu
             }
+        }
+
+        private func makeMenuAnchorPreview() -> UITargetedPreview? {
+            guard menuAnchorView.window != nil else {
+                return nil
+            }
+            let parameters = UIPreviewParameters()
+            parameters.backgroundColor = .clear
+            parameters.visiblePath = UIBezierPath(roundedRect: menuAnchorView.bounds, cornerRadius: 4)
+            parameters.shadowPath = UIBezierPath()
+            return UITargetedPreview(view: menuAnchorView, parameters: parameters)
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configuration: UIContextMenuConfiguration,
+            highlightPreviewForItemWithIdentifier identifier: any NSCopying
+        ) -> UITargetedPreview? {
+            makeMenuAnchorPreview()
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configuration: UIContextMenuConfiguration,
+            dismissalPreviewForItemWithIdentifier identifier: any NSCopying
+        ) -> UITargetedPreview? {
+            makeMenuAnchorPreview()
         }
 
         func contextMenuInteraction(
