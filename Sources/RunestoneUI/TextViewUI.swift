@@ -1037,14 +1037,95 @@ class PTextView: TextView {
     class BreakpointView: UIView {
     }
 
+    /// Tap recognizer for the gutter that fails once a press is held too long or drifts,
+    /// so long-press attempts to open the breakpoint context menu never accidentally toggle
+    /// breakpoints when the user lifts their finger.
+    final class GutterTapGestureRecognizer: UITapGestureRecognizer {
+        var maximumPressDuration: TimeInterval = 0.25
+        var maximumMovement: CGFloat = 12
+
+        private var cancelTimer: Timer?
+        private var initialLocation: CGPoint?
+
+        override var state: UIGestureRecognizer.State {
+            didSet {
+                if state != oldValue {
+                    invalidateTimer()
+                }
+            }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            initialLocation = touches.first?.location(in: view)
+            invalidateTimer()
+            scheduleTimer()
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesMoved(touches, with: event)
+            guard let initialLocation, let current = touches.first?.location(in: view) else {
+                return
+            }
+            let dx = current.x - initialLocation.x
+            let dy = current.y - initialLocation.y
+            if dx * dx + dy * dy > maximumMovement * maximumMovement {
+                failTap()
+            }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            invalidateTimer()
+            super.touchesEnded(touches, with: event)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            invalidateTimer()
+            super.touchesCancelled(touches, with: event)
+        }
+
+        override func reset() {
+            invalidateTimer()
+            initialLocation = nil
+            super.reset()
+        }
+
+        @objc private func failTap() {
+            invalidateTimer()
+            if state == .possible {
+                state = .failed
+            } else {
+                state = .cancelled
+            }
+        }
+
+        private func scheduleTimer() {
+            cancelTimer = .scheduledTimer(
+                timeInterval: maximumPressDuration,
+                target: self,
+                selector: #selector(failTap),
+                userInfo: nil,
+                repeats: false
+            )
+        }
+
+        private func invalidateTimer() {
+            cancelTimer?.invalidate()
+            cancelTimer = nil
+        }
+    }
+
     // We put this window on top of the textview, so we can capture taps and context menus
     // on the gutter without interfering with Runestone's text-selection gestures.
     class OverlayView: UIView, UIContextMenuInteractionDelegate {
         weak var container: PTextView?
-        private var tapRecognizer: UITapGestureRecognizer?
+        private(set) var tapRecognizer: GutterTapGestureRecognizer?
+        private var activePreviewLine: Int?
+        private var previewSnapshotView: UIView?
         private let menuAnchorView: UIView = {
             let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 20))
             view.backgroundColor = .clear
+            view.layer.cornerRadius = 5
             view.isUserInteractionEnabled = false
             return view
         }()
@@ -1059,7 +1140,7 @@ class PTextView: TextView {
             isUserInteractionEnabled = true
             addSubview(menuAnchorView)
 
-            let tap = UITapGestureRecognizer(target: self, action: #selector(gutterTapped))
+            let tap = GutterTapGestureRecognizer(target: self, action: #selector(gutterTapped))
             tapRecognizer = tap
             addGestureRecognizer(tap)
             addInteraction(UIContextMenuInteraction(delegate: self))
@@ -1117,19 +1198,17 @@ class PTextView: TextView {
             guard let line = lineNumber(at: location) else {
                 return nil
             }
-            let sourceRect = CGRect(
-                x: 0,
-                y: max(0, location.y - 10),
-                width: max(bounds.width, 1),
-                height: 20
-            )
+            clearPreviewHighlight()
+            let sourceRect = lineAnchorRect(for: line, fallbackLocation: location)
             menuAnchorView.frame = sourceRect
+            activePreviewLine = line
             guard let menu = coordinator.delegate.uitextViewGutterContextMenu(
                 container,
                 line: line,
                 sourceView: self,
                 sourceRect: sourceRect
             ) else {
+                activePreviewLine = nil
                 return nil
             }
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
@@ -1137,14 +1216,76 @@ class PTextView: TextView {
             }
         }
 
-        private func makeMenuAnchorPreview() -> UITargetedPreview? {
+        private func lineAnchorRect(for line: Int, fallbackLocation: CGPoint) -> CGRect {
+            if let container {
+                let tl = TextLocation(lineNumber: line, column: 0)
+                if let loc = container.location(at: tl),
+                   let pos = container.position(from: container.beginningOfDocument, offset: loc) {
+                    let caret = container.caretRect(for: pos)
+                    let y = caret.minY - container.contentOffset.y
+                    if caret.height > 0 {
+                        return CGRect(
+                            x: 0,
+                            y: max(0, y),
+                            width: max(bounds.width, 1),
+                            height: caret.height
+                        )
+                    }
+                }
+            }
+            return CGRect(
+                x: 0,
+                y: max(0, fallbackLocation.y - 10),
+                width: max(bounds.width, 1),
+                height: 20
+            )
+        }
+
+        private func clearPreviewHighlight() {
+            previewSnapshotView?.removeFromSuperview()
+            previewSnapshotView = nil
+            menuAnchorView.backgroundColor = .clear
+        }
+
+        private func makeMenuPreview(forHighlight: Bool) -> UITargetedPreview? {
             guard menuAnchorView.window != nil else {
                 return nil
             }
+            clearPreviewHighlight()
             let parameters = UIPreviewParameters()
             parameters.backgroundColor = .clear
-            parameters.visiblePath = UIBezierPath(roundedRect: menuAnchorView.bounds, cornerRadius: 4)
-            parameters.shadowPath = UIBezierPath()
+
+            if forHighlight,
+               let container,
+               let line = activePreviewLine,
+               let bpView = container.breakpointViews[line],
+               bpView.window != nil {
+                // Snapshot the composite gutter badge (ribbon + line number + indicator) so
+                // Haptic Touch lifts the full breakpoint badge with its pointed silhouette.
+                let rectInOverlay = convert(bpView.bounds, from: bpView)
+                let rectInContainer = container.convert(bpView.bounds, from: bpView)
+                menuAnchorView.frame = rectInOverlay
+                if let snapshot = container.resizableSnapshotView(
+                    from: rectInContainer,
+                    afterScreenUpdates: false,
+                    withCapInsets: .zero
+                ) {
+                    snapshot.frame = menuAnchorView.bounds
+                    snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                    snapshot.isUserInteractionEnabled = false
+                    menuAnchorView.addSubview(snapshot)
+                    previewSnapshotView = snapshot
+                }
+                parameters.visiblePath = bpView.ribbonPath(in: menuAnchorView.bounds)
+                return UITargetedPreview(view: menuAnchorView, parameters: parameters)
+            }
+
+            if forHighlight {
+                menuAnchorView.backgroundColor = UIColor.tintColor.withAlphaComponent(0.24)
+            } else {
+                parameters.shadowPath = UIBezierPath()
+            }
+            parameters.visiblePath = UIBezierPath(roundedRect: menuAnchorView.bounds, cornerRadius: 5)
             return UITargetedPreview(view: menuAnchorView, parameters: parameters)
         }
 
@@ -1153,7 +1294,7 @@ class PTextView: TextView {
             configuration: UIContextMenuConfiguration,
             highlightPreviewForItemWithIdentifier identifier: any NSCopying
         ) -> UITargetedPreview? {
-            makeMenuAnchorPreview()
+            makeMenuPreview(forHighlight: true)
         }
 
         func contextMenuInteraction(
@@ -1161,7 +1302,7 @@ class PTextView: TextView {
             configuration: UIContextMenuConfiguration,
             dismissalPreviewForItemWithIdentifier identifier: any NSCopying
         ) -> UITargetedPreview? {
-            makeMenuAnchorPreview()
+            makeMenuPreview(forHighlight: false)
         }
 
         func contextMenuInteraction(
@@ -1169,11 +1310,25 @@ class PTextView: TextView {
             willDisplayMenuFor configuration: UIContextMenuConfiguration,
             animator: (any UIContextMenuInteractionAnimating)?
         ) {
-            // Only cancel an in-flight tap once the context menu actually commits to displaying,
-            // so slow taps that release before menu presentation are never swallowed.
             if let tapRecognizer, tapRecognizer.isEnabled {
                 tapRecognizer.isEnabled = false
                 tapRecognizer.isEnabled = true
+            }
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            willEndFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            let clearHighlight = { [weak self] in
+                self?.clearPreviewHighlight()
+                self?.activePreviewLine = nil
+            }
+            if let animator {
+                animator.addCompletion(clearHighlight)
+            } else {
+                clearHighlight()
             }
         }
     }
@@ -1241,7 +1396,12 @@ class PTextView: TextView {
     public override func layoutSubviews() {
         super.layoutSubviews()
         let f = frame
-        overlayView.frame = CGRect (x: 0, y: contentOffset.y, width: gutterWidth, height: f.height)
+        overlayView.frame = CGRect(
+            x: 0,
+            y: contentOffset.y,
+            width: safeAreaInsets.left + gutterWidth,
+            height: f.height
+        )
 
         let host = lineNumbersContainerView
         if underlayView.superview == nil {
@@ -1463,18 +1623,14 @@ class PTextView: TextView {
             }
         }
 
-        override func draw(_ rect: CGRect) {
-            // Define the start point of the path
+        func ribbonPath(in rect: CGRect) -> UIBezierPath {
             let startPoint = CGPoint(x: rect.minX, y: rect.midY)
-
-            // Define the other points of the path
             let topLeft = CGPoint(x: rect.minX, y: rect.minY)
             let topRight = CGPoint(x: rect.maxX - arrowSize, y: rect.minY)
             let pointRight = CGPoint(x: rect.maxX, y: rect.midY)
             let bottomRight = CGPoint(x: rect.maxX - arrowSize, y: rect.maxY)
             let bottomLeft = CGPoint(x: rect.minX, y: rect.maxY)
 
-            // Create the bezier path
             let path = UIBezierPath()
             path.move(to: startPoint)
             path.addLine(to: topLeft)
@@ -1483,6 +1639,11 @@ class PTextView: TextView {
             path.addLine(to: bottomRight)
             path.addLine(to: bottomLeft)
             path.close()
+            return path
+        }
+
+        override func draw(_ rect: CGRect) {
+            let path = ribbonPath(in: rect)
 
             let fillColor = isDisabled ? UIColor.systemGray : UIColor.systemBlue
             fillColor.setFill()
