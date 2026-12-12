@@ -75,6 +75,7 @@ public final class TextViewUIStore {
     fileprivate var textView: PTextView?
     fileprivate var editMenuInteraction: UIEditMenuInteraction?
     fileprivate var language: TreeSitterLanguage?
+    fileprivate var languageProvider: TreeSitterLanguageProvider?
     /// The coordinator of the `TextViewUI` that shows the text view now.
     fileprivate weak var owner: TextViewUI.TextViewCoordinator?
 
@@ -91,6 +92,7 @@ public final class TextViewUIStore {
         textView = nil
         editMenuInteraction = nil
         language = nil
+        languageProvider = nil
         owner = nil
     }
 }
@@ -183,6 +185,8 @@ public extension TextViewUIDelegate{
 /// - `.includeLookupSymbol(Bool)` - Controls whether the "Lookup Symbol" menu is added to the text editor
 public struct TextViewUI: UIViewRepresentable {
     @Environment(\.language) var language: TreeSitterLanguage?
+    @Environment(\.languageProvider) var languageProvider: TreeSitterLanguageProvider?
+    @Environment(\.codeFoldingEnabled) var codeFoldingEnabled: Bool
     @Environment(\.lineHeightMultiplier) var lineHeightMultiplier: Double
     @Environment(\.showSpaces) var showSpaces: Bool
     @Environment(\.showTabs) var showTabs: Bool
@@ -286,6 +290,8 @@ public struct TextViewUI: UIViewRepresentable {
         tv.characterPairTrailingComponentDeletionMode = context.coordinator.characterPairTrailingComponentDeletionMode
         //tv.kern = 0.3
         tv.isLineWrappingEnabled = context.coordinator.lineWrappingEnabled
+        context.coordinator.codeFoldingEnabled = codeFoldingEnabled
+        tv.isCodeFoldingEnabled = codeFoldingEnabled
         tv.gutterMinimumCharacterCount = 3
         //tv.showPageGuide = true
         //tv.pageGuideColumn = 80
@@ -324,6 +330,7 @@ public struct TextViewUI: UIViewRepresentable {
         store.owner = coordinator
         // The text view already has this language mode; do not parse again.
         coordinator.language = store.language
+        coordinator.languageProvider = store.languageProvider
 
         // The edit menu interaction refers to the previous coordinator.
         if let oldMenu = store.editMenuInteraction {
@@ -367,10 +374,12 @@ public struct TextViewUI: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.delegate = delegate
         if let language {
-            if language !== coordinator.language {
-                tv.setLanguageMode(TreeSitterLanguageMode (language: language))
+            if language !== coordinator.language || languageProvider !== coordinator.languageProvider {
+                tv.setLanguageMode(TreeSitterLanguageMode(language: language, languageProvider: languageProvider))
                 coordinator.language = language
+                coordinator.languageProvider = languageProvider
                 store?.language = language
+                store?.languageProvider = languageProvider
             }
         }
         coordinator.lineHeightMultiplier = lineHeightMultiplier
@@ -417,6 +426,10 @@ public struct TextViewUI: UIViewRepresentable {
         tv.highlightedLine = highlightLine
         tv.showLineNumbers = showLineNumbers
         tv.isLineWrappingEnabled = coordinator.lineWrappingEnabled
+        coordinator.codeFoldingEnabled = codeFoldingEnabled
+        if tv.isCodeFoldingEnabled != codeFoldingEnabled {
+            tv.isCodeFoldingEnabled = codeFoldingEnabled
+        }
 
         tv.characterPairs = characterPairs
         coordinator.findInteraction = findInteraction
@@ -456,6 +469,8 @@ public struct TextViewUI: UIViewRepresentable {
 
     public class TextViewCoordinator: NSObject, TextViewDelegate, UIScrollViewDelegate, PTextViewDelegate, UIEditMenuInteractionDelegate {
         var language: TreeSitterLanguage? = nil
+        var languageProvider: TreeSitterLanguageProvider? = nil
+        var codeFoldingEnabled: Bool = false
         var lineHeightMultiplier: Double = 1.3
         var lineWrappingEnabled: Bool = true
         var showTabs: Bool = false
@@ -616,6 +631,15 @@ public struct TextViewUI: UIViewRepresentable {
                 startsAtColumnZero: startsAtColumnZero
             )
         }
+
+        public func textViewDidChangeCodeFolding(_ textView: TextView) {
+            guard let ptv = textView as? PTextView else {
+                return
+            }
+            ptv.updateBreakpointView()
+            ptv.updateSignalConnectionViews()
+            ptv.publishLineAnchors()
+        }
     }
 }
 
@@ -642,6 +666,8 @@ public enum SpellCheckType {
 
 extension EnvironmentValues {
     @Entry public var language: TreeSitterLanguage? = nil
+    @Entry public var languageProvider: TreeSitterLanguageProvider? = nil
+    @Entry public var codeFoldingEnabled: Bool = false
     @Entry public var lineHeightMultiplier: Double = 1.0
     @Entry public var showSpaces: Bool = false
     @Entry public var showTabs: Bool = false
@@ -664,6 +690,16 @@ extension View {
     /// Used to choose the indentation and coloring tree sitter for the text in the UI
     public func language(_ language: TreeSitterLanguage?) -> some View {
         environment(\.language, language)
+    }
+
+    /// Provides embedded Tree-sitter languages (for example inside Markdown fenced code blocks).
+    public func languageProvider(_ value: TreeSitterLanguageProvider?) -> some View {
+        environment(\.languageProvider, value)
+    }
+
+    /// Controls whether code folding is enabled in the gutter.
+    public func codeFoldingEnabled(_ value: Bool) -> some View {
+        environment(\.codeFoldingEnabled, value)
     }
 
     /// The line-height is multiplied with the value.
@@ -898,6 +934,18 @@ class PTextView: TextView {
     /// Test seam used by RunestoneUITests when no host window is present.
     /// Nil in production, where live `isFirstResponder` and `markedTextRange` are read.
     var completionKeyResponderStateProvider: (() -> (isFirstResponder: Bool, hasMarkedText: Bool))?
+
+    /// Test seam used by RunestoneUITests to simulate collapsed fold ranges without
+    /// bundling a Tree-sitter grammar inside RunestoneUI. Nil in production, where
+    /// Runestone's `TextView.isLineHidden(_:)` is queried directly.
+    var lineHiddenOverride: ((Int) -> Bool)?
+
+    private func isLineFoldedHidden(_ lineIndex: Int) -> Bool {
+        if let lineHiddenOverride {
+            return lineHiddenOverride(lineIndex)
+        }
+        return isLineHidden(lineIndex)
+    }
 
     private lazy var completionKeyCommands: [UIKeyCommand] = {
         let specs: [(input: String, action: Selector, repeatable: Bool)] = [
@@ -1259,6 +1307,7 @@ class PTextView: TextView {
                let container,
                let line = activePreviewLine,
                let bpView = container.breakpointViews[line],
+               !bpView.isHidden,
                bpView.window != nil {
                 // Snapshot the composite gutter badge (ribbon + line number + indicator) so
                 // Haptic Touch lifts the full breakpoint badge with its pointed silhouette.
@@ -1399,7 +1448,7 @@ class PTextView: TextView {
         overlayView.frame = CGRect(
             x: 0,
             y: contentOffset.y,
-            width: safeAreaInsets.left + gutterWidth,
+            width: max(0, safeAreaInsets.left + gutterWidth - foldingGutterWidth),
             height: f.height
         )
 
@@ -1468,6 +1517,9 @@ class PTextView: TextView {
     func publishLineAnchors() {
         var anchors: [Int: CGRect] = [:]
         for line in breakpoints {
+            if isLineFoldedHidden(line) {
+                continue
+            }
             let tl = TextLocation(lineNumber: line, column: 0)
             guard let loc = location(at: tl),
                   let p = position(from: beginningOfDocument, offset: loc) else {
@@ -1509,33 +1561,39 @@ class PTextView: TextView {
 
     func updateBreakpointView (for breakpoints: Set<Int>) {
         for bpLine in breakpoints {
+            if isLineFoldedHidden(bpLine) {
+                breakpointViews[bpLine]?.isHidden = true
+                continue
+            }
             let tl = TextLocation (lineNumber: bpLine, column: 0)
             guard let loc = location(at: tl) else {
                 if let v = breakpointViews.removeValue(forKey: bpLine) {
                     v.removeFromSuperview()
                 }
-                return
+                continue
             }
             guard let p = position(from: beginningOfDocument, offset: loc) else {
                 if let v = breakpointViews.removeValue(forKey: bpLine) {
                     v.removeFromSuperview()
                 }
-                return
+                continue
             }
             let rect = caretRect(for: p)
             let bpFrame = CGRect(
                 x: gutterLeadingPadding,
                 y: rect.minY,
-                width: max(0, gutterWidth - gutterLeadingPadding - 5 - reservedWidthForSignalMarker(on: bpLine, lineHeight: rect.height)),
+                width: max(0, gutterWidth - foldingGutterWidth - gutterLeadingPadding - 5 - reservedWidthForSignalMarker(on: bpLine, lineHeight: rect.height)),
                 height: rect.height
             )
             let isDisabled = disabledBreakpoints.contains(bpLine)
             let isConditional = conditionalBreakpoints.contains(bpLine)
             if let bpView = breakpointViews [bpLine] {
+                bpView.isHidden = false
                 bpView.frame = bpFrame
                 bpView.updateAppearance(isDisabled: isDisabled, isConditional: isConditional)
             } else {
                 let prv = PointedRectangleView(frame: bpFrame)
+                prv.isHidden = false
                 prv.backgroundColor = UIColor.clear
                 prv.updateAppearance(isDisabled: isDisabled, isConditional: isConditional)
                 underlayView.addSubview(prv)
@@ -1556,6 +1614,10 @@ class PTextView: TextView {
                 }
                 continue
             }
+            if isLineFoldedHidden(line) {
+                signalConnectionViews[line]?.isHidden = true
+                continue
+            }
             let tl = TextLocation(lineNumber: line, column: 0)
             guard let loc = location(at: tl),
                   let position = position(from: beginningOfDocument, offset: loc) else {
@@ -1569,10 +1631,12 @@ class PTextView: TextView {
             let rect = caretRect(for: position)
             let markerFrame = signalConnectionMarkerFrame(for: rect)
             if let existingView = signalConnectionViews[line] as? SignalConnectionView {
+                existingView.isHidden = false
                 existingView.frame = markerFrame
                 existingView.configure(with: marker)
             } else {
                 let markerView = SignalConnectionView(frame: markerFrame)
+                markerView.isHidden = false
                 markerView.configure(with: marker)
                 underlayView.addSubview(markerView)
                 signalConnectionViews[line] = markerView
@@ -1594,7 +1658,7 @@ class PTextView: TextView {
     private func signalConnectionMarkerFrame(for caretRect: CGRect) -> CGRect {
         let size = signalConnectionMarkerSize(for: caretRect.height)
         return CGRect(
-            x: gutterWidth - size - 3,
+            x: gutterWidth - foldingGutterWidth - size - 3,
             y: caretRect.minY + (caretRect.height - size) / 2,
             width: size,
             height: size
@@ -1603,6 +1667,9 @@ class PTextView: TextView {
 
     func signalConnectionMarkerLine(at point: CGPoint) -> Int? {
         for (line, view) in signalConnectionViews {
+            if view.isHidden {
+                continue
+            }
             if view.frame.insetBy(dx: -6, dy: -4).contains(point) {
                 return line
             }
